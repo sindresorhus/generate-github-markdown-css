@@ -44,7 +44,7 @@ function extractStyles(rules, cssText, {extraAllowableClasses = []} = {}) {
 		}
 
 		if (/^[:[\w]/.test(selector)) {
-			if (selector === '[hidden][hidden]') {
+			if (selector === '[hidden][hidden]' || selector === ':is()') {
 				return undefined;
 			}
 
