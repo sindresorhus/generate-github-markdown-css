@@ -2,54 +2,75 @@ import postcss from 'postcss';
 import {cachedFetch, getUniqueClasses, renderMarkdown, reverseUnique, unique, zip} from './utilities.js';
 import {ALLOW_CLASS, ALLOW_TAGS, manuallyAddedStyle} from './constants.js';
 
+function isRuleUnderAtRule(rule) {
+	for (let {parent} = rule; parent; parent = parent.parent) {
+		// Keep @layer rules, drop everything else (like '@keyframes', '@media')
+		if (parent.type === 'atrule' && parent.name !== 'layer') {
+			return true;
+		}
+	}
+
+	return false;
+}
+
 function extractStyles(rules, cssText, {extraAllowableClasses = []} = {}) {
 	const allowableClassList = new Set([...ALLOW_CLASS, ...extraAllowableClasses]);
 
-	function select(selector) {
+	const a11yLinkUnderlinesPrefix = '[data-a11y-link-underlines=true] ';
+	const ignoredPatterns = [
+		'.tasklist-issue-content',
+		'.section-focus',
+		'.zeroclipboard-container',
+	];
+
+	function normalizeSelector(selector) {
+		if (selector.startsWith(a11yLinkUnderlinesPrefix)) {
+			selector = selector.slice(a11yLinkUnderlinesPrefix.length);
+			if (!selector.startsWith('.markdown-body ')) {
+				return undefined;
+			}
+		} else if (selector.startsWith('html ') || selector.startsWith('body ')) {
+			selector = selector.slice(5);
+		} else if (selector.startsWith(':root ')) {
+			selector = selector.slice(6);
+		}
+
+		if (ignoredPatterns.some(pattern => selector.includes(pattern))) {
+			return undefined;
+		}
+
 		if (selector.startsWith('.markdown-body')) {
-			return true;
+			return selector;
 		}
 
 		if (/^[:[\w]/.test(selector)) {
-			if (selector === '[hidden][hidden]') {
-				return false;
+			if (selector === '[hidden][hidden]' || selector === ':is()') {
+				return undefined;
 			}
 
 			if (selector.includes('[data-') && !selector.includes('[data-color-mode')) {
-				return false;
+				return undefined;
 			}
 
 			const tag = selector.match(/^\w[-\w]+/);
 			if (tag && !ALLOW_TAGS.has(tag[0])) {
-				return false;
+				return undefined;
 			}
 
 			const klass = selector.match(/\.[-\w]+/);
 			if (klass && !allowableClassList.has(klass[0])) {
-				return false;
+				return undefined;
 			}
 
-			return true;
+			return selector;
 		}
 
 		const klass = selector.match(/^\.[-\w]+/);
-		if (klass) {
-			return allowableClassList.has(klass[0]);
+		if (klass && allowableClassList.has(klass[0])) {
+			return selector;
 		}
 
-		return false;
-	}
-
-	function fixSelector(selector) {
-		if (selector.startsWith('html ') || selector.startsWith('body ')) {
-			return selector.slice(5);
-		}
-
-		if (selector.startsWith(':root ')) {
-			return selector.slice(6);
-		}
-
-		return selector;
+		return undefined;
 	}
 
 	function fixDeclaration(declaration) {
@@ -64,17 +85,6 @@ function extractStyles(rules, cssText, {extraAllowableClasses = []} = {}) {
 		}
 	}
 
-	function isRuleUnderAtRule(rule) {
-		for (let {parent} = rule; parent; parent = parent.parent) {
-			// Keep @layer rules, drop everything else (like '@keyframes')
-			if (parent.type === 'atrule' && parent.name !== 'layer') {
-				return true;
-			}
-		}
-
-		return false;
-	}
-
 	const root = postcss.parse(cssText);
 	root.walkRules(rule => {
 		if (isRuleUnderAtRule(rule)) {
@@ -87,8 +97,7 @@ function extractStyles(rules, cssText, {extraAllowableClasses = []} = {}) {
 			}
 		} else {
 			rule.selectors = rule.selectors
-				.filter(selector => select(selector))
-				.map(selector => fixSelector(selector))
+				.map(selector => normalizeSelector(selector))
 				.filter(Boolean);
 			if (rule.selector.length > 0) {
 				rule.walkDecls(fixDeclaration);
@@ -122,7 +131,13 @@ function extractVariables(themes, name, cssText) {
 	}
 
 	const root = postcss.parse(cssText);
-	root.walkRules(rule => rule.walkDecls(pushOrReplace));
+	root.walkRules(rule => {
+		if (isRuleUnderAtRule(rule)) {
+			return;
+		}
+
+		rule.walkDecls(pushOrReplace);
+	});
 }
 
 function classifyRules(rules) {
@@ -193,17 +208,27 @@ function classifyRules(rules) {
 	return result;
 }
 
-function applyColors(colors, rules) {
+function applyColors(colorsList, rules) {
+	const lookup = name => {
+		for (const colors of colorsList) {
+			if (colors && name in colors) {
+				return colors[name];
+			}
+		}
+
+		return undefined;
+	};
+
 	for (const rule of rules) {
 		rule.walkDecls(decl => {
-			if (decl.value.includes('var(')) {
-				decl.value = decl.value.replaceAll(/var\((.+?)\)/g, (match, name) => {
-					name = name.split(',')[0];
-					if (name in colors) {
-						return colors[name];
-					}
-
-					return match;
+			let previous;
+			let iterations = 0;
+			while (decl.value.includes('var(') && decl.value !== previous && iterations < 10) {
+				previous = decl.value;
+				iterations++;
+				decl.value = decl.value.replaceAll(/var\(([^()]+)\)/g, (match, content) => {
+					const name = content.split(',')[0].trim();
+					return lookup(name) ?? match;
 				});
 			}
 		});
@@ -321,19 +346,27 @@ export default async function getCSS({
 
 	rules = classifyRules(rules).rules;
 
-	// Find all variables used across all styles
+	// Find all variables used across all styles (including transitive references)
 	const usedVariables = new Set();
+	const collectVariables = value => {
+		for (const match of value.matchAll(/var\((?<name>[-\w]+?)[,)]/g)) {
+			usedVariables.add(match.groups.name);
+		}
+	};
+
 	for (const rule of rules) {
 		rule.walkDecls(({value}) => {
-			const re = /var\((?<name>[-\w]+?)[,)]/g;
-			let match = null;
-			do {
-				match = re.exec(value);
-				if (match) {
-					usedVariables.add(match.groups.name);
-				}
-			} while (match);
+			collectVariables(value);
 		});
+	}
+
+	const activeThemes = [colors.shared, colors[light], colors[dark]].filter(Boolean);
+	for (const name of usedVariables) {
+		for (const theme of activeThemes) {
+			if (name in theme) {
+				collectVariables(theme[name]);
+			}
+		}
 	}
 
 	const colorSchemeLight = postcss.decl({prop: 'color-scheme', value: 'light'});
@@ -371,8 +404,7 @@ export default async function getCSS({
 				rules.unshift(first);
 				rules.unshift(hoisted);
 			} else {
-				rules = applyColors(colors[light], rules);
-				rules = applyColors(colors.shared, rules);
+				rules = applyColors([colors[light], colors.shared], rules);
 
 				rules[0].prepend(light.startsWith('dark') ? colorSchemeDark : colorSchemeLight);
 

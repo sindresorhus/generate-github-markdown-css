@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {test} from 'node:test';
+import postcss from 'postcss';
 import {renderMarkdown} from './utilities.js';
 import githubMarkdownCss from './index.js';
 
@@ -110,15 +111,31 @@ test('transparentBackground - onlyVariables', async () => {
 	assert.ok(css.includes('--bgColor-default: transparent'), 'should set --bgColor-default to transparent');
 });
 
-test('link underline styles are included', async () => {
+function getEffectiveLinkDeclarations(css) {
+	const declarations = {};
+	const root = postcss.parse(css);
+	root.walkRules(rule => {
+		if (rule.selectors.includes('.markdown-body a')) {
+			rule.walkDecls(decl => {
+				declarations[decl.prop] = decl.value;
+			});
+		}
+	});
+	return declarations;
+}
+
+test('link underline styles are included and not overridden', async () => {
 	const css = await githubMarkdownCss();
-	assert.ok(css.includes('.markdown-body a {\n  text-decoration: underline;'), 'should include link underline styles');
-	assert.ok(css.includes('text-underline-offset'), 'should include underline offset');
+	const declarations = getEffectiveLinkDeclarations(css);
+	assert.equal(declarations['text-decoration'], 'underline', 'final text-decoration for .markdown-body a should be underline');
+	assert.ok(declarations['text-underline-offset'], 'should include underline offset');
 });
 
 test('link underline styles in onlyStyles mode', async () => {
 	const css = await githubMarkdownCss({onlyStyles: true});
-	assert.ok(css.includes('.markdown-body a {\n  text-decoration: underline;'), 'should include link underline styles in onlyStyles mode');
+	const declarations = getEffectiveLinkDeclarations(css);
+	assert.equal(declarations['text-decoration'], 'underline', 'final text-decoration for .markdown-body a should be underline in onlyStyles mode');
+	assert.ok(declarations['text-underline-offset'], 'should include underline offset in onlyStyles mode');
 });
 
 test('no link underline styles in onlyVariables mode', async () => {
@@ -129,4 +146,27 @@ test('no link underline styles in onlyVariables mode', async () => {
 test('no transparentBackground by default', async () => {
 	const css = await githubMarkdownCss();
 	assert.ok(!css.includes('--bgColor-default: transparent'), 'should not have transparent background by default');
+});
+
+test('all referenced CSS variables are defined in auto mode', async () => {
+	const css = await githubMarkdownCss();
+	const root = postcss.parse(css);
+	const defined = new Set();
+	const used = new Set();
+	root.walkDecls(decl => {
+		if (decl.prop.startsWith('--')) {
+			defined.add(decl.prop);
+		}
+
+		for (const match of decl.value.matchAll(/var\((--[-\w]+)/g)) {
+			used.add(match[1]);
+		}
+	});
+	const missing = [...used].filter(variable => !defined.has(variable));
+	assert.deepEqual(missing, [], `undefined CSS variables: ${missing.join(', ')}`);
+});
+
+test('all CSS variables are resolved in single mode', async () => {
+	const css = await githubMarkdownCss({light: 'light', dark: 'light'});
+	assert.ok(!css.includes('var(--'), 'single mode should not contain unresolved var(--...)');
 });
