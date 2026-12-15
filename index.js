@@ -138,6 +138,14 @@ function extractVariables(themes, name, cssText) {
 
 		rule.walkDecls(pushOrReplace);
 	});
+
+	// Extract 'solid' from '@property --tw-border-style {initial-value: solid}'
+	root.walkAtRules('property', atRule => {
+		const initialValue = atRule.nodes?.find(node => node.prop === 'initial-value');
+		if (initialValue) {
+			pushOrReplace(postcss.decl({prop: atRule.params, value: initialValue.value}));
+		}
+	});
 }
 
 function classifyRules(rules) {
@@ -313,8 +321,8 @@ export default async function getCSS({
 			// If it's a theme variable file extract colors, otherwise extract style
 			extractVariables(colors, name, cssText);
 		} else {
-			// Primer*.css contains styles and variables that apply to all themes
-			if (name.startsWith('primer')) {
+			// Primer*.css and tailwind*.css files contain styles and variables that apply to all themes
+			if (name.startsWith('primer') || name.startsWith('tailwind')) {
 				extractVariables(colors, 'shared', cssText);
 			}
 
